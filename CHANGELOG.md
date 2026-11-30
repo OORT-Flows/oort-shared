@@ -8,6 +8,86 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-11-30
+
+OH-88 S8 (OH-389), ADR-0012. Adds the ES256/JWKS verifier next to the legacy
+HS-only API, plus the attack and BFF vectors shared with the Hub, the TS mirror
+and the reference BFF (S11). **Nothing existing changes behaviour**:
+`decode_token`, `get_oort_context`, `JWT_SECRET`/`JWT_ALGORITHM` work as in 0.6.0.
+
+### Added
+- `JwksVerifier` + `VerifierConfig` (`oort_shared.verifier`). One table
+  `kid → (kty, alg, key)`: the Hub's ES256 keys from the JWKS, and the HS256
+  shared secret only under the reserved kid `hs-legacy` (HS tokens without a
+  `kid`, as the Hub issues them today, resolve to that row). The header `alg`
+  must be the row's alg; no algorithm list, no fallback between rows.
+  - Refuses `jku`, `x5u`, `jwk`, `x5c` and `crit` headers; `alg` other than
+    ES256/HS256 (incl. `none`); a kid outside `[A-Za-z0-9_-]{1,128}`.
+  - ES256 signatures must be raw r‖s (64 bytes) with 0 < r, s < n: DER, r=0,
+    s=0 and s ≥ n are refused before verification.
+  - `jwks_uri` defaults to `<issuer>/.well-known/jwks.json` and must be on the
+    issuer's origin (https; `http://localhost` only for dev). No redirects,
+    3 s timeout, 64 KiB cap.
+  - JWKS cache per process: fresh for `max-age` clamped to [30 s, 300 s];
+    unknown kid → refetch at most once every 30 s; JWKS unreachable → only a
+    kid of the last good set is accepted, for up to 15 min after the last
+    **successful** fetch (stale-if-error; with `max-age` 300 that is ~10 min
+    of outage tolerance once the set goes stale); an unknown kid is refused;
+    **never** an HS fallback. The fetch sends `Accept-Encoding: identity` and
+    refuses a content-encoded body (no decompression bomb past the cap).
+  - The fetch runs outside the key-set lock and is single-flight; a cached
+    kid resolves lock-free, so `averify` never stalls the event loop on a
+    fetch in flight (paths that need the network go to a worker thread).
+  - `exp`/`iat`/`nbf` must be finite numbers (NaN/Infinity → `malformed_claim`).
+    JWKs whose kid is not the RFC 7638 thumbprint, off-curve points, private
+    members, `use≠sig` or `alg≠ES256` are dropped.
+  - Leeway 60 s on `exp`/`nbf`; `iat` more than 60 s in the future is refused.
+  - F1 mode: ES requires `iss` (exact), `typ` `at+jwt`/`application/at+jwt`
+    (case-insensitive) and `aud` containing the leaf (**ES without `aud` is
+    always refused**, D123). HS accepts tokens without `aud`/`iss`; when they
+    are present they must match. HS is accepted only while
+    `now < hs_accept_until` (if configured) and only if `hs_secret` is set.
+  - Every refusal raises `TokenVerificationError` (a `TokenError`) with the
+    generic message "Invalid token" and a stable `.reason`.
+- Failure metric hook: `on_failure(VerificationFailure)` with `reason`,
+  `client_id` (read from the payload only when the signature verified,
+  sanitized: `absent`/`invalid`; `unverified` for any earlier refusal),
+  `alg` and `kid_known`. Default: one structured WARNING on logger
+  `oort_shared.verifier` (`oort_reason`, `oort_client_id`, …). No token, no PII.
+  Source of the F1 cohort gate (D141).
+- `oort_context_dependency(verifier, on_verified=None)`: FastAPI dependency
+  built on the verifier (generic 401; `on_verified` for `client_id`/`scope`
+  checks — sync or `async def`; an awaitable result is awaited, so an async
+  hook that raises refuses the request). `VerifiedToken` exposes `payload`, `client_id`, `scopes`, `alg`, `kid`.
+- `oort_shared.bff`: reference decisions of the leaf BFF — `sanitize_next`,
+  `refresh_request_verdict`, `expired_access_action` (D72, D82, D92, D95, D98, D102).
+- Vector files shipped in the package (`oort_shared/vectors/`):
+  `token_vectors.json` (72 vectors: algorithm confusion, header attacks, kid
+  traversal, ECDSA encodings, off-curve key, aud/iss/typ, F1 HS window,
+  TEST ring in PROD config) and `bff_vectors.json` (data-driven decisions +
+  16 behavioural scenarios: sid fixation, malicious `next`, RSC/fetch/prefetch
+  → 401, anti-loop, middleware never refreshes, `refresh_superseded` re-reads
+  the store, no claims after `exp`, purge on 401, POST without `Origin` → 403).
+- `oort_shared.testing`: runnable harnesses — `token_vector_cases()` /
+  `check_token_vector()` for leaf CIs, and `oort_shared.testing.bff`
+  (`BffUnderTest` protocol, `run_bff_scenario()`) for the reference BFF (S11).
+- Dependency: `cryptography>=43` (ECDSA, already the backend of PyJWT ES256).
+
+### Migration (leaf, F1)
+1. Bump to `v0.7.0`; build one `JwksVerifier` per process with
+   `VerifierConfig(issuer=<HUB_TOKEN_ISSUER of the environment>,
+   audience=<the leaf's client id>, hs_secret=<JWT_SECRET>)`.
+2. Replace `Depends(get_oort_context)` with
+   `Depends(oort_context_dependency(verifier))`.
+3. Run the vectors in the leaf's CI (see README).
+4. At F2 the leaf deploys `hs_accept_until = t_F2 + 60 min + leeway` (D116);
+   at F3 it drops `hs_secret`.
+
+### JWT contract change
+- **No claim is added, removed, renamed or retyped.** The new verifier reads
+  the claims the Hub issues in F0 (HS) and the F2 profile (ES256 + `kid` +
+  `typ: at+jwt` + `iss` + `aud` + `client_id`/`scope`). `role` stays required.
+
 ## [0.6.0] — 2026-06-04
 
 ### Added

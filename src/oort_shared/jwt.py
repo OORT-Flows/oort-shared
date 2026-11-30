@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+from typing import Any
 from uuid import UUID
 
 import jwt
@@ -20,6 +22,15 @@ def decode_token(token: str, secret: str, algorithm: str = "HS256") -> TokenClai
     except jwt.InvalidTokenError as exc:
         raise TokenError("Invalid token") from exc
 
+    return claims_from_payload(payload)
+
+
+def claims_from_payload(payload: Mapping[str, Any]) -> TokenClaims:
+    """Map an already-verified JWT payload to `TokenClaims`.
+
+    Shared by the legacy `decode_token` and the JWKS verifier. Raises
+    TokenError on a missing required claim or a malformed claim value.
+    """
     for claim in _REQUIRED_CLAIMS:
         if claim not in payload:
             raise TokenError(f"Missing claim: {claim}")

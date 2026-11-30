@@ -107,6 +107,91 @@ if is_super_admin(ctx):
 
 ---
 
+## ES256 / JWKS verifier (0.7.0, OH-88)
+
+The Hub is moving from a shared HS256 secret to ES256 tokens signed by a key
+ring published at `<issuer>/.well-known/jwks.json` (ADR-0012). `JwksVerifier`
+accepts both while a leaf is in **F1**, and only ES once `hs_accept_until`
+passes (**F3**). `decode_token` / `get_oort_context` are unchanged and keep
+working for HS-only leaves.
+
+```python
+from datetime import datetime, UTC
+from typing import Annotated
+from fastapi import Depends
+from oort_shared import JwksVerifier, OORTContext, VerifierConfig, oort_context_dependency
+
+verifier = JwksVerifier(            # one per process: it owns the JWKS cache
+    VerifierConfig(
+        issuer=settings.HUB_TOKEN_ISSUER,      # e.g. https://hub-backend.southcentralus-test-01.oortlabs.ai
+        audience="oort_flows",                 # this leaf's client id
+        hs_secret=settings.JWT_SECRET,         # F1 only; None from F3 on
+        hs_accept_until=None,                  # F2: t_F2 + 60 min + leeway (tz-aware)
+    )
+)
+OORTCtx = Annotated[OORTContext, Depends(oort_context_dependency(verifier))]
+```
+
+| Rule | Value |
+|---|---|
+| Key table | `kid → (kty, alg, key)`; ES256 kids from the JWKS (kid = RFC 7638 thumbprint); HS256 only as `hs-legacy` (or no kid) |
+| Refused headers | `jku`, `x5u`, `jwk`, `x5c`, `crit`; `alg` ∉ {ES256, HS256} |
+| JWKS | pinned to the issuer origin; no redirects; refetch ≤ 1 / 30 s on unknown kid; TTL = `max-age` clamped to [30, 300] s; stale-if-error for known kids only, until 15 min after the **last successful fetch** (with `max-age` 300 that is ~10 min of outage tolerance once the set goes stale); no `Content-Encoding` (identity only, 64 KiB raw cap); never an HS fallback |
+| Time | leeway 60 s; `iat` > now + 60 s → refused |
+| ES (F1/F2) | `iss` exact, `typ` `at+jwt`/`application/at+jwt` (any case), `aud` ∋ audience — ES without `aud` is always refused |
+| HS (F1) | no `aud`/`iss` needed (checked if present); refused when `hs_secret` is None or `now ≥ hs_accept_until` |
+| Errors | `TokenVerificationError` (a `TokenError`), message always "Invalid token", reason on `.reason` |
+
+**Metrics.** `JwksVerifier(..., on_failure=callback)` gets a
+`VerificationFailure(reason, client_id, alg, kid_known)` on every refusal
+(`client_id` is a label, not an identity: it is read from the payload only
+when the signature verified, and is `unverified` otherwise, so a forged token
+cannot inject labels). The
+default logs a WARNING `oort_shared.token_verification_failed` with
+`oort_reason`/`oort_client_id`; count it per client and reason. This is the
+source of the F1 cohort gate (D141).
+
+**Async.** `await verifier.averify(token)` verifies inline when no network
+I/O is needed (cached kid, HS, early refusal) and in a worker thread when the
+JWKS must be fetched or a fetch is already in flight. The fetch never holds the
+key-set lock, so a cached-kid verification is never blocked by a slow fetch
+(e.g. one triggered by random unknown kids).
+
+**`on_verified`.** `oort_context_dependency(verifier, on_verified=hook)` runs
+`hook(verified_token)` after verification; the hook may be sync or `async def`
+(an awaitable result is awaited, so an async check that raises refuses the
+request — it never fails open). Raise an `HTTPException` to refuse.
+
+### Vectors in your CI
+
+The package ships the contract vectors (`oort_shared/vectors/*.json`) and the
+harnesses to run them. Every leaf runs the token vectors:
+
+```python
+import pytest
+from oort_shared.testing import check_token_vector, token_vector_cases
+
+@pytest.mark.parametrize("case", token_vector_cases(), ids=lambda c: c.id)
+def test_oort_token_vectors(case):
+    check_token_vector(case)            # or check_token_vector(case, verify=my_verify)
+```
+
+A leaf with a BFF also runs `oort_shared.testing.bff`: the data-driven
+decisions (`check_sanitize_next`, `check_refresh_request`,
+`check_expired_access_action`) against its own functions, and the behavioural
+scenarios (`run_bff_scenario(id, adapter)`) against an adapter implementing
+`BffUnderTest`. The reference implementation and the normative guide are
+S11; `oort_shared.bff` holds the reference decisions. A TS mirror reads the
+same JSON files and implements the same scenario ids.
+
+Regenerate the token vectors (new random keys, same ids) with
+`uv run python scripts/generate_token_vectors.py`.
+
+The opt-in integration test against the real TEST JWKS:
+`OORT_SHARED_LIVE_JWKS=1 uv run pytest tests/test_live_jwks.py`.
+
+---
+
 ## The product-side wrapper you should write
 
 Don't call `get_oort_context` directly from routes — wrap it once per product so the product slug check is enforced consistently:
@@ -142,7 +227,7 @@ Now every protected route is one annotation away from being correctly authentica
 | Variable | Required | Default | Notes |
 |---|---|---|---|
 | `JWT_SECRET` | yes | — | Must match the Hub's signing secret exactly. In production, sourced from Azure Key Vault via Managed Identity. |
-| `JWT_ALGORITHM` | no | `HS256` | Will gain `RS256` support during a future migration; both will be accepted during the transition. |
+| `JWT_ALGORITHM` | no | `HS256` | Legacy `get_oort_context` only. The asymmetric migration is ES256 via `JwksVerifier` (configured in code, not by this variable). |
 
 If `JWT_SECRET` is missing, `get_oort_context` raises `HTTPException(500, "Server misconfigured")`. **Never** transport tokens in URL query params — only `Authorization: Bearer` headers or HttpOnly cookies forwarded to the header.
 
@@ -187,7 +272,7 @@ uv sync                       # install runtime + dev deps
 uv run pytest                 # run tests
 uv run ruff check .           # lint
 uv run ruff format .          # format
-uv run mypy oort_shared       # type-check
+uv run mypy                    # type-check (strict, src/oort_shared)
 ```
 
 Tests live under `tests/` and use `pytest` + `pytest-asyncio`. Every public function in `oort_shared/` must have at least one happy-path and one error-path test. PRs that change the JWT contract must update the corresponding tests in the same commit.
@@ -199,8 +284,13 @@ Tests live under `tests/` and use `pytest` + `pytest-asyncio`. Every public func
 ```
 oort_shared/
 ├── __init__.py     # public re-exports
-├── jwt.py          # decode_token()
-├── auth.py         # require_product_access(), get_oort_context()
+├── jwt.py          # decode_token() (HS legacy), claims_from_payload()
+├── verifier.py     # JwksVerifier, VerifierConfig (ES256 + F1 HS)
+├── jwks.py         # JWKS parsing, pinned fetcher, key cache
+├── bff.py          # reference BFF decisions (next, refresh origin, expired access)
+├── auth.py         # require_product_access(), get_oort_context(), oort_context_dependency()
+├── testing/        # vector harnesses for leaf CIs and the reference BFF
+├── vectors/        # token_vectors.json, bff_vectors.json
 ├── schemas.py      # OORTContext, TokenClaims
 └── errors.py       # TokenError, AccessDeniedError
 ```
