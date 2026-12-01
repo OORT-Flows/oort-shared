@@ -1,0 +1,7 @@
+# Keeps the SHA-pinned GitHub Actions in ci.yml current (OH-393, ASVS V10.3.2).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

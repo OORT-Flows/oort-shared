@@ -8,6 +8,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+OH-88 S11 (OH-393). Docs, reference implementations and CI only: **the library's
+public API and the JWT contract do not change** (no claim added, removed,
+renamed or retyped), so no release is needed for leaves.
+
+### Added
+- `docs/BFF_GUIDE.md`: normative guide of the leaf BFF (PT-BR, rules B-1..B-53 (plus B-7a, B-14a, B-28a),
+  each citing its grill decision; traceability table decision → rule → test).
+- `docs/CUTOVER_RUNBOOK.md`: per-client cut-over F1 → F2 → F2-pending → F3 and
+  the go/no-go checklist (vectors green, cohort canary with ≥ 1 `member`,
+  verification failures = 0, `hs_accept_until` confirmed, `token_client` issued,
+  and G8: the Hub refuses a `code_verifier` on a code minted without a challenge, B-14a).
+- `reference/fastapi/`: reference BFF on FastAPI (server-side store keyed by the
+  hash of a 256-bit `__Host-` sid, sealed refresh/access, middleware without
+  refresh, intermediate page, same-origin POST refresh with owner lock 8 s /
+  Hub timeout 4 s / loser re-read 2 s, `refresh_superseded` re-read, WS ticket),
+  passing 100% of the BFF and token vectors.
+- `reference/next/`: the same BFF on Next.js 15 App Router, with a TS port of the
+  BFF harness over the same `bff_vectors.json` and a TS verifier (jose 6.1.3)
+  passing every token vector with the normative reason.
+- Both references: a callback without `state` never exchanges the code; it
+  restarts the PKCE login (B-14, login CSRF per RFC 9700 §2.1.1), and the
+  existing session is only replaced after state + PKCE prove the flow. Baseline
+  security headers on every response (B-28a) and redaction of `code`/`state`/
+  `ticket` in access logs and in uvicorn's WS handshake log line (B-7a). A WS
+  ticket is burned before the `Origin` check, so a refused handshake leaves
+  nothing to replay (B-48). The FastAPI reference requires an explicit
+  `WEB_CONCURRENCY=1` with `BFF_SINGLE_INSTANCE=1` (B-2).
+- `.github/workflows/ci.yml`: library (pytest, ruff, mypy), FastAPI reference
+  and Next reference (tsc, vitest, build) on every push and PR. Every action is
+  pinned to a commit SHA (an `actions-pinned` job fails otherwise), checkout does
+  not persist its token, `npm ci --ignore-scripts`; `.github/dependabot.yml`
+  keeps the pins current.
+
 ## [0.7.0] — 2026-11-30
 
 OH-88 S8 (OH-389), ADR-0012. Adds the ES256/JWKS verifier next to the legacy

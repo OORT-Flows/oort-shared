@@ -1,0 +1,94 @@
+# oort-shared CI (OH-88 S11 / OH-393).
+#   python-lib        the library: pytest (incl. the S8 vectors), ruff, mypy strict
+#   fastapi-reference reference/fastapi: tests + 100% of the S8 BFF and token vectors, ruff, mypy
+#   next-reference    reference/next: typecheck, vitest (100% of the S8 BFF and token vectors
+#                     through the TS port of the harness), next build
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Supply chain (ASVS V10.3.2): every `uses:` is pinned to a 40-char commit SHA
+  # (Dependabot bumps them, .github/dependabot.yml) and checkout drops its token
+  # before any dependency install code runs. This job fails on an unpinned `uses:`.
+  actions-pinned:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: every uses is pinned to a commit SHA
+        run: |
+          if grep -rnE '^\s*(-\s*)?uses:' .github/workflows | grep -vE 'uses:\s*[^@[:space:]]+@[0-9a-f]{40}(\s|$)'; then
+            echo "unpinned action(s) above: pin to a 40-char commit SHA" >&2
+            exit 1
+          fi
+
+  python-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - run: uv run ruff check .
+      # usage.py predates the formatter gate; formatting it is a separate change.
+      - run: uv run ruff format --check --extend-exclude src/oort_shared/usage.py .
+      - run: uv run mypy
+
+  fastapi-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: reference/fastapi
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run pytest -q
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  next-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: reference/next
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: reference/next/package-lock.json
+      - run: npm ci --ignore-scripts  # no dependency lifecycle scripts run in CI
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+      - run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"

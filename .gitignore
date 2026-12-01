@@ -38,3 +38,8 @@ coverage.xml
 .env
 .env.local
 .python-version
+
+# Next.js reference (reference/next)
+node_modules/
+.next/
+*.tsbuildinfo

@@ -180,9 +180,20 @@ A leaf with a BFF also runs `oort_shared.testing.bff`: the data-driven
 decisions (`check_sanitize_next`, `check_refresh_request`,
 `check_expired_access_action`) against its own functions, and the behavioural
 scenarios (`run_bff_scenario(id, adapter)`) against an adapter implementing
-`BffUnderTest`. The reference implementation and the normative guide are
-S11; `oort_shared.bff` holds the reference decisions. A TS mirror reads the
-same JSON files and implements the same scenario ids.
+`BffUnderTest`. `oort_shared.bff` holds the reference decisions.
+
+The normative leaf BFF contract is [`docs/BFF_GUIDE.md`](docs/BFF_GUIDE.md)
+(PT-BR, OH-88 S11) and the per-client cut-over is
+[`docs/CUTOVER_RUNBOOK.md`](docs/CUTOVER_RUNBOOK.md) (F1 → F2 → F2-pending → F3,
+go/no-go). Two tested reference BFFs live in this repo and pass 100% of the
+BFF and token vectors in CI (`.github/workflows/ci.yml`):
+
+- `reference/fastapi/` — FastAPI, `JwksVerifier`, Redis or (1 process only) memory store;
+- `reference/next/` — Next.js 15 App Router, with a TS port of the BFF harness
+  (`test/harness.ts`) and a TS verifier that passes the token vectors with the
+  same reasons.
+
+Leaves copy a reference; they do not depend on it.
 
 Regenerate the token vectors (new random keys, same ids) with
 `uv run python scripts/generate_token_vectors.py`.
@@ -293,6 +304,10 @@ oort_shared/
 ├── vectors/        # token_vectors.json, bff_vectors.json
 ├── schemas.py      # OORTContext, TokenClaims
 └── errors.py       # TokenError, AccessDeniedError
+
+docs/                # BFF_GUIDE.md (normative), CUTOVER_RUNBOOK.md
+reference/fastapi/   # reference leaf BFF (FastAPI), own uv project
+reference/next/      # reference leaf BFF (Next.js 15), own npm project
 ```
 
 Keep the surface area small. New helpers should be justified by **at least two** consuming products — otherwise they belong in the product, not here.

@@ -1,0 +1,61 @@
+[project]
+name = "oort-bff-reference-fastapi"
+version = "0.0.0"
+description = "Reference leaf BFF (FastAPI) for the OH-88 token contract — not published, copied by leaves"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dependencies = [
+    "oort-shared",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "cryptography>=43.0.0",
+    "redis>=5.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "fakeredis[lua]>=2.26.0",
+    "ruff>=0.6.0",
+    "mypy>=1.11.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+oort-shared = { path = "../..", editable = true }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = [".", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["oort_bff_reference", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["fakeredis.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# oort-shared ships no py.typed marker yet: type-check against its sources.
+module = ["oort_shared", "oort_shared.*"]
+follow_untyped_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
