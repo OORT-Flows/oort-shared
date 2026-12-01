@@ -1,8 +1,10 @@
 // Refresh API and middleware (D30, D54, D72, D82, D84, D92, D98, D102).
 import { describe, expect, it } from 'vitest'
 
+import { accessCookieValue } from '@/lib/bff/accessCookie'
 import { LOCK_TTL_MS, LOSER_POLL_MS } from '@/lib/bff/constants'
-import { digest, lockKey } from '@/lib/bff/vault'
+import { storePair } from '@/lib/bff/handlers'
+import { digest, lockKey, type AccessRecord } from '@/lib/bff/vault'
 
 import { ACCESS_COOKIE, NextReferenceBff, OWN_ORIGIN, SESSION_COOKIE } from './adapter'
 import { parseSetCookie } from './harness'
@@ -88,14 +90,30 @@ describe('refresh API', () => {
   it('[SEC D54] refresh_superseded → re-read the store and serve the winner', async () => {
     const ref = await NextReferenceBff.create()
     const sid = await expired(ref)
+    const h = digest(sid)
     ref.hub.outcome = 'refresh_superseded'
-    ref.hub.beforeRefresh = async () => {
-      setImmediate(() => { void ref.rotateConcurrently(sid) }) // the race winner writes during the poll
+    const winner: AccessRecord[] = []
+    // The loser already re-read the store once and found nothing. The request that
+    // won the rotation writes now, inside the loser's poll interval, so the next
+    // re-read must find it. Awaited, not raced against a fixed number of yields:
+    // the winner's verify (a JWKS refetch after the clock jump) has no bounded duration.
+    ref.rt.sleep = async (ms) => {
+      ref.clock.advance(ms / 1000)
+      if (winner.length > 0) return
+      const record = await ref.rt.vault.getSession(h)
+      if (record === null) throw new Error('no session to rotate')
+      const stored = await storePair(ref.rt, h, await ref.hub.newPair(), record.generation + 1)
+      if (stored === null) throw new Error('the winner access did not verify')
+      winner.push(stored)
     }
     const response = await post(ref, sid)
+    expect(winner).toHaveLength(1) // the loser polled, and the winner wrote during that poll
     expect(response.status).toBe(200)
-    expect(setCookies(response).map((c) => c.name)).toEqual([ACCESS_COOKIE])
-    expect(await ref.storeHas(sid)).toBe(true)
+    const cookies = setCookies(response)
+    expect(cookies.map((c) => c.name)).toEqual([ACCESS_COOKIE]) // never a logout
+    expect(cookies[0]?.value).toBe(accessCookieValue(winner[0]!.exp, winner[0]!.handle)) // the winner's access
+    expect(ref.hub.refreshCalls).toBe(1)
+    expect((await ref.rt.vault.getSession(h))?.generation).toBe(2) // the winner's rotation kept
   })
 
   it('[SEC D54] refresh_superseded with nothing to read → 503, never a logout (≤ ~2 s)', async () => {
@@ -115,24 +133,37 @@ describe('refresh API', () => {
   it('[D72] two concurrent refreshes of one session → one Hub call; the loser reads the store', async () => {
     const ref = await NextReferenceBff.create()
     const sid = await expired(ref)
-    let release: () => void = () => undefined
-    const gate = new Promise<void>((resolve) => { release = resolve })
-    ref.hub.beforeRefresh = async () => { await gate }
+    const signal = (): { promise: Promise<void>, fire: () => void } => {
+      let fire: () => void = () => undefined
+      const promise = new Promise<void>((resolve) => { fire = resolve })
+      return { promise, fire }
+    }
+    const winnerInHub = signal() // the first request holds the lock, inside the Hub call
+    const loserPolling = signal() // the second request lost the lock and is polling
+    const releaseHub = signal()
+    ref.hub.beforeRefresh = async () => {
+      winnerInHub.fire()
+      await releaseHub.promise
+    }
+    let first: Promise<Response> | null = null
+    // The loser's 2 s budget runs in fake time; it waits on the winner's completion
+    // instead of a real-time sleep, so scheduling never decides the outcome.
     ref.rt.sleep = async (ms) => {
       ref.clock.advance(ms / 1000)
-      await new Promise((resolve) => setTimeout(resolve, ms / 10))
+      loserPolling.fire()
+      await first
     }
-    const first = post(ref, sid)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    first = post(ref, sid)
+    await winnerInHub.promise
     const second = post(ref, sid)
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    release()
+    await loserPolling.promise
+    releaseHub.fire()
     const responses = await Promise.all([first, second])
     expect(responses.map((r) => r.status)).toEqual([200, 200])
     expect(ref.hub.refreshCalls).toBe(1)
     const values = new Set(responses.map((r) => r.headers.getSetCookie()[0]?.split(';')[0]))
-    expect(values.size).toBe(1)
-    expect(await ref.store.get(lockKey(digest(sid)))).toBeNull()
+    expect(values.size).toBe(1) // the loser read the winner's access from the store
+    expect(await ref.store.get(lockKey(digest(sid)))).toBeNull() // lock released
   })
 
   it('[D84] lock with owner: compare-and-delete, 8 s TTL', async () => {

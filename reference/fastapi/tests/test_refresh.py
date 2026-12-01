@@ -15,7 +15,7 @@ from oort_bff_reference.settings import (
     LOSER_POLL_SECONDS,
     SESSION_COOKIE,
 )
-from oort_bff_reference.vault import digest, lock_key
+from oort_bff_reference.vault import AccessRecord, access_cookie_value, digest, lock_key
 
 SAME = {"Origin": OWN_ORIGIN}
 
@@ -114,26 +114,34 @@ def test_hub_unavailable_is_503_and_keeps_the_session(ref: ReferenceBff) -> None
 
 def test_sec_d54_superseded_rereads_store_and_serves_the_winner(ref: ReferenceBff) -> None:
     sid = expired(ref)
+    h = digest(sid)
     ref.hub.outcome = "refresh_superseded"
-    winner_wrote: list[bool] = []
+    winner: list[AccessRecord] = []
 
-    async def winner_writes_during_the_poll() -> None:
-        # Simulates the concurrent request that won the rotation.
-        async def later() -> None:
-            await asyncio.sleep(0)
-            record = await ref.bff.vault.get_session(digest(sid))
+    async def winner_writes_during_the_poll(seconds: float) -> None:
+        # The loser already re-read the store once and found nothing. The
+        # concurrent request that won the rotation writes now, inside the
+        # loser's poll interval, so the next re-read must find it. Awaited, not
+        # raced: the winner's verify may hop to a worker thread (JWKS refetch
+        # after the fake clock jump), which no fixed number of yields outlasts.
+        ref.clock.advance(seconds)
+        if not winner:
+            record = await ref.bff.vault.get_session(h)
             assert record is not None
-            await ref.bff.store_pair(digest(sid), ref.hub.new_pair(), record.generation + 1)
-            winner_wrote.append(True)
+            stored = await ref.bff.store_pair(h, ref.hub.new_pair(), record.generation + 1)
+            assert stored is not None
+            winner.append(stored)
 
-        asyncio.get_running_loop().create_task(later())
-
-    ref.hub.before_refresh = winner_writes_during_the_poll
+    ref.bff.sleep = winner_writes_during_the_poll
     response = post_refresh(ref, sid)
-    assert winner_wrote == [True]
+    assert len(winner) == 1  # the loser polled, and the winner wrote during that poll
     assert response.status_code == 200
-    assert {c.name for c in to_bff_response(response).set_cookies} == {ACCESS_COOKIE}
-    assert ref.store_has(sid)
+    cookies = to_bff_response(response).set_cookies
+    assert [c.name for c in cookies] == [ACCESS_COOKIE]  # never a logout
+    assert cookies[0].value == access_cookie_value(winner[0])  # the winner's access, served
+    assert ref.hub.refresh_calls == 1
+    record = ref.session_record(sid)
+    assert record is not None and record.generation == 2  # the winner's rotation kept
 
 
 def test_sec_d54_superseded_without_winner_is_retry_never_logout(ref: ReferenceBff) -> None:
@@ -151,26 +159,33 @@ def test_sec_d54_superseded_without_winner_is_retry_never_logout(ref: ReferenceB
 async def test_d72_two_concurrent_refreshes_make_one_hub_call() -> None:
     ref = ReferenceBff()
     sid = expired(ref)
-    gate = asyncio.Event()
+    winner_in_hub = asyncio.Event()  # the first request holds the lock, inside the Hub call
+    loser_polling = asyncio.Event()  # the second request lost the lock and is polling
+    release_hub = asyncio.Event()
+    winner: list[asyncio.Task[httpx.Response]] = []
 
-    async def slow_hub() -> None:
-        await gate.wait()
+    async def hub_holds_the_winner() -> None:
+        winner_in_hub.set()
+        await release_hub.wait()
 
-    async def scaled_sleep(seconds: float) -> None:
-        ref.clock.advance(seconds)  # the loser's 2 s budget, in fake time
-        await asyncio.sleep(seconds / 10)  # ...and 0.2 s of real time for the winner
+    async def loser_sleep(seconds: float) -> None:
+        # The loser's 2 s budget runs in fake time; it waits on the winner's
+        # completion instead of a real-time sleep, so scheduling never decides.
+        ref.clock.advance(seconds)
+        loser_polling.set()
+        await asyncio.wait_for(asyncio.shield(winner[0]), timeout=10)
 
-    ref.hub.before_refresh = slow_hub
-    ref.bff.sleep = scaled_sleep
+    ref.hub.before_refresh = hub_holds_the_winner
+    ref.bff.sleep = loser_sleep
     transport = httpx.ASGITransport(app=ref.app)
     async with httpx.AsyncClient(transport=transport, base_url=OWN_ORIGIN) as client:
         headers = {**SAME, "cookie": f"{SESSION_COOKIE}={sid}"}
-        first = asyncio.create_task(client.post("/api/auth/refresh", headers=headers))
-        await asyncio.sleep(0.01)
+        winner.append(asyncio.create_task(client.post("/api/auth/refresh", headers=headers)))
+        await asyncio.wait_for(winner_in_hub.wait(), timeout=10)
         second = asyncio.create_task(client.post("/api/auth/refresh", headers=headers))
-        await asyncio.sleep(0.01)
-        gate.set()
-        responses = await asyncio.gather(first, second)
+        await asyncio.wait_for(loser_polling.wait(), timeout=10)
+        release_hub.set()
+        responses = await asyncio.gather(winner[0], second)
     assert [r.status_code for r in responses] == [200, 200]
     assert ref.hub.refresh_calls == 1
     values = {r.headers["set-cookie"].split(";")[0] for r in responses}

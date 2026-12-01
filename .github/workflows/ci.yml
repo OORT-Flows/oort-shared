@@ -48,8 +48,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest -q
       - run: uv run ruff check .
-      # usage.py predates the formatter gate; formatting it is a separate change.
-      - run: uv run ruff format --check --extend-exclude src/oort_shared/usage.py .
+      - run: uv run ruff format --check .
       - run: uv run mypy
 
   fastapi-reference:
